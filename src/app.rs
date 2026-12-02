@@ -45,11 +45,45 @@ pub struct EventFormState {
     pub all_day: bool,
     pub location: String,
     pub description: String,
-    pub active_field: usize, // 0..=7
+    pub rrule: String,
+    pub active_field: usize, // 0..=10 (8: Repeat, 9: Save, 10: Cancel)
 }
 
 impl EventFormState {
-    pub const TOTAL_FIELDS: usize = 9;
+    pub const TOTAL_FIELDS: usize = 11;
+    pub const RRULE_PRESETS: [&'static str; 5] = [
+        "",
+        "FREQ=DAILY",
+        "FREQ=WEEKLY",
+        "FREQ=MONTHLY",
+        "FREQ=YEARLY",
+    ];
+
+    pub fn cycle_rrule(&mut self, forward: bool) {
+        let current = self.rrule.trim();
+        let idx = Self::RRULE_PRESETS
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(current));
+        let next_idx = match idx {
+            Some(i) => {
+                if forward {
+                    (i + 1) % Self::RRULE_PRESETS.len()
+                } else if i == 0 {
+                    Self::RRULE_PRESETS.len() - 1
+                } else {
+                    i - 1
+                }
+            }
+            None => {
+                if forward {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        self.rrule = Self::RRULE_PRESETS[next_idx].to_string();
+    }
 
     pub fn new_with_date(
         date: NaiveDate,
@@ -80,6 +114,7 @@ impl EventFormState {
             all_day: false,
             location: String::new(),
             description: String::new(),
+            rrule: String::new(),
             active_field: 0,
         }
     }
@@ -96,6 +131,7 @@ impl EventFormState {
             all_day: ev.all_day,
             location: ev.location.clone().unwrap_or_default(),
             description: ev.description.clone().unwrap_or_default(),
+            rrule: ev.rrule.clone().unwrap_or_default(),
             active_field: 0,
         }
     }
@@ -1176,6 +1212,13 @@ impl App {
             (start, end)
         };
 
+        let rrule_trimmed = form.rrule.trim();
+        let rrule_opt = if rrule_trimmed.is_empty() {
+            None
+        } else {
+            Some(rrule_trimmed.to_string())
+        };
+
         let event = if let Some(id) = form.event_id {
             // Updating existing event
             let mut ev = self.db.get_event_by_id(&id)?.unwrap_or_else(|| {
@@ -1206,7 +1249,10 @@ impl App {
             ev.start_time = start_time;
             ev.end_time = end_time;
             ev.all_day = form.all_day;
-            ev.sync_status = SyncStatus::UpdatedLocally;
+            ev.rrule = rrule_opt;
+            if ev.sync_status == SyncStatus::Synced || ev.remote_id.is_some() {
+                ev.sync_status = SyncStatus::UpdatedLocally;
+            }
             ev.updated_at = Local::now();
             ev
         } else {
@@ -1232,6 +1278,7 @@ impl App {
             } else {
                 Some(form.location)
             };
+            ev.rrule = rrule_opt;
             ev
         };
 

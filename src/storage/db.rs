@@ -527,6 +527,15 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_account_last_synced(&self, id: &str, synced_at: DateTime<Local>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE accounts SET last_synced_at = ?1 WHERE id = ?2",
+            params![synced_at.to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_calendar(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM events WHERE calendar_id = ?1", params![id])?;
@@ -719,7 +728,7 @@ impl Database {
             WHERE e.sync_status != 'deleted_locally'
               AND (?1 IS NOT NULL OR c.enabled = 1)
               AND (?1 IS NULL OR e.calendar_id = ?1)
-              AND (?2 IS NULL OR e.end_time >= ?2)
+              AND (?2 IS NULL OR e.end_time >= ?2 OR (e.rrule IS NOT NULL AND e.rrule != ''))
               AND (?3 IS NULL OR e.start_time <= ?3)
               AND (?4 IS NULL OR (
                   e.title LIKE ?4 
@@ -735,6 +744,27 @@ impl Database {
             params![calendar_id, start_str, end_str, pattern, max_limit],
             |row| Self::row_to_event(row),
         )?;
+        let mut events = Vec::new();
+        for ev in iter {
+            events.push(ev?);
+        }
+        Ok(events)
+    }
+
+    pub fn get_events_by_calendar(&self, calendar_id: &str) -> Result<Vec<Event>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, calendar_id, title, description, location,
+                   start_time, end_time, all_day, rrule, sync_status,
+                   remote_id, etag, updated_at
+            FROM events
+            WHERE calendar_id = ?1
+            ORDER BY start_time ASC
+            "#,
+        )?;
+
+        let iter = stmt.query_map(params![calendar_id], |row| Self::row_to_event(row))?;
         let mut events = Vec::new();
         for ev in iter {
             events.push(ev?);
@@ -830,6 +860,17 @@ impl Database {
             conn.execute("DELETE FROM events WHERE id = ?1", params![id])?;
         }
 
+        let _ = conn.execute(
+            "DELETE FROM notified_events WHERE event_id = ?1",
+            params![id],
+        );
+        Ok(())
+    }
+
+    /// Permanently removes an event row from SQLite (used after remote deletion succeeds).
+    pub fn purge_event(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM events WHERE id = ?1", params![id])?;
         let _ = conn.execute(
             "DELETE FROM notified_events WHERE event_id = ?1",
             params![id],

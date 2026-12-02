@@ -446,3 +446,116 @@ async fn test_mcp_error_handling() {
     // Invalid resource error code -32602
     assert_eq!(responses[2]["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn test_mcp_rrule_lifecycle_and_free_slots() {
+    let db = Arc::new(Database::in_memory().unwrap());
+
+    // 1. Create a weekly recurring event starting Monday 2026-11-02 10:00-11:00
+    let create_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "create_event",
+            "arguments": {
+                "title": "Weekly Sync",
+                "start_time": "2026-11-02T10:00:00",
+                "end_time": "2026-11-02T11:00:00",
+                "rrule": "FREQ=WEEKLY;BYDAY=MO"
+            }
+        }
+    });
+    let res = send_mcp_messages(db.clone(), &[create_msg]).await;
+    assert_eq!(res[0]["result"]["isError"], false);
+    let created: Value =
+        serde_json::from_str(res[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let event_id = created["event"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["event"]["rrule"], "FREQ=WEEKLY;BYDAY=MO");
+
+    // 2. Invalid RRULE returns tool error
+    let invalid_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "create_event",
+            "arguments": {
+                "title": "Bad Repeat",
+                "start_time": "2026-11-02T12:00:00",
+                "rrule": "NOT_A_VALID_RRULE"
+            }
+        }
+    });
+    let res = send_mcp_messages(db.clone(), &[invalid_msg]).await;
+    assert_eq!(res[0]["result"]["isError"], true);
+
+    // 3. list_events on next Monday (2026-11-09) includes the recurring event
+    let list_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "list_events",
+            "arguments": {
+                "start_date": "2026-11-09",
+                "end_date": "2026-11-09"
+            }
+        }
+    });
+    let res = send_mcp_messages(db.clone(), &[list_msg]).await;
+    assert_eq!(res[0]["result"]["isError"], false);
+    let list_json: Value =
+        serde_json::from_str(res[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let titles: Vec<&str> = list_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["title"].as_str())
+        .collect();
+    assert!(titles.contains(&"Weekly Sync"));
+
+    // 4. find_free_slots on next Monday (2026-11-09) blocks 10:00-11:00
+    let slots_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "find_free_slots",
+            "arguments": {
+                "date": "2026-11-09",
+                "duration_minutes": 30,
+                "start_hour": 9,
+                "end_hour": 12
+            }
+        }
+    });
+    let res = send_mcp_messages(db.clone(), &[slots_msg]).await;
+    let slots_json: Value =
+        serde_json::from_str(res[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let free_slots = slots_json["free_slots"].as_array().unwrap();
+    assert_eq!(free_slots.len(), 2);
+    assert_eq!(free_slots[0]["start_formatted"], "09:00");
+    assert_eq!(free_slots[0]["end_formatted"], "10:00");
+    assert_eq!(free_slots[1]["start_formatted"], "11:00");
+    assert_eq!(free_slots[1]["end_formatted"], "12:00");
+
+    // 5. Update event to clear RRULE with empty string
+    let clear_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "update_event",
+            "arguments": {
+                "id": &event_id,
+                "rrule": ""
+            }
+        }
+    });
+    let res = send_mcp_messages(db.clone(), &[clear_msg]).await;
+    assert_eq!(res[0]["result"]["isError"], false);
+    let updated: Value =
+        serde_json::from_str(res[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(updated["event"]["rrule"].is_null());
+}

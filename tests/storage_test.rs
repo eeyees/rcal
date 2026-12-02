@@ -80,4 +80,53 @@ mod tests {
             .unwrap();
         assert!(!updated_personal.enabled);
     }
+
+    #[test]
+    fn test_remote_delete_tombstone_and_purge() {
+        let db = Database::in_memory().expect("Failed to create in-memory db");
+        let today = Local::now().date_naive();
+        let start = Local
+            .from_local_datetime(&today.and_hms_opt(9, 0, 0).unwrap())
+            .unwrap();
+        let end = Local
+            .from_local_datetime(&today.and_hms_opt(10, 0, 0).unwrap())
+            .unwrap();
+
+        let mut remote_ev = Event::new(
+            "cal_work".to_string(),
+            "Synced Remote Meeting".to_string(),
+            start,
+            end,
+            false,
+        );
+        remote_ev.remote_id = Some("remote_abc_123".to_string());
+        remote_ev.sync_status = rcal::model::SyncStatus::Synced;
+        let ev_id = remote_ev.id.clone();
+
+        db.save_event(&remote_ev).unwrap();
+
+        // delete_event marks remote events as deleted_locally tombstone
+        db.delete_event(&ev_id).unwrap();
+        assert!(db.get_all_events().unwrap().iter().all(|e| e.id != ev_id));
+        let pending = db.get_pending_sync_events("cal_work").unwrap();
+        assert!(pending
+            .iter()
+            .any(|e| e.id == ev_id && e.sync_status == rcal::model::SyncStatus::DeletedLocally));
+
+        // get_events_by_calendar sees the tombstone so pulls won't duplicate it
+        assert!(db
+            .get_events_by_calendar("cal_work")
+            .unwrap()
+            .iter()
+            .any(|e| e.id == ev_id));
+
+        // purge_event permanently removes the row after remote delete succeeds
+        db.purge_event(&ev_id).unwrap();
+        assert!(db.get_event_by_id(&ev_id).unwrap().is_none());
+        assert!(db
+            .get_pending_sync_events("cal_work")
+            .unwrap()
+            .iter()
+            .all(|e| e.id != ev_id));
+    }
 }

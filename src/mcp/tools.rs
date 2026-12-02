@@ -96,6 +96,10 @@ pub fn get_tools() -> Vec<Tool> {
                     "location": {
                         "type": "string",
                         "description": "Optional location or virtual meeting URL."
+                    },
+                    "rrule": {
+                        "type": "string",
+                        "description": "Optional RFC 5545 recurrence rule (e.g. 'FREQ=WEEKLY;BYDAY=MO,WE,FR' or 'FREQ=DAILY;COUNT=5')."
                     }
                 },
                 "required": ["title", "start_time"]
@@ -138,6 +142,10 @@ pub fn get_tools() -> Vec<Tool> {
                     "location": {
                         "type": "string",
                         "description": "New location."
+                    },
+                    "rrule": {
+                        "type": "string",
+                        "description": "New RFC 5545 recurrence rule (e.g. 'FREQ=WEEKLY;BYDAY=MO,WE,FR'). Pass empty string to clear."
                     }
                 },
                 "required": ["id"]
@@ -319,29 +327,22 @@ fn handle_list_events(args: serde_json::Value, db: &Database) -> ToolCallResult 
         }
     };
 
+    let limit = args.limit.or(Some(50));
     match db.get_events_filtered(
         Some(start_time),
         Some(end_time),
         args.calendar_id.as_deref(),
         args.query.as_deref(),
-        args.limit.or(Some(50)),
+        None,
     ) {
         Ok(events) => {
+            let start_d = start_time.date_naive();
+            let end_d = end_time.date_naive();
             let event_dtos: Vec<serde_json::Value> = events
                 .iter()
-                .map(|e| {
-                    json!({
-                        "id": e.id,
-                        "calendar_id": e.calendar_id,
-                        "title": e.title,
-                        "description": e.description,
-                        "location": e.location,
-                        "start_time": e.start_time.to_rfc3339(),
-                        "end_time": e.end_time.to_rfc3339(),
-                        "all_day": e.all_day,
-                        "time_str": e.time_str(),
-                    })
-                })
+                .filter(|e| event_intersects_date_range(e, start_d, end_d))
+                .take(limit.unwrap_or(50))
+                .map(event_to_dto)
                 .collect();
 
             let result = json!({
@@ -360,6 +361,61 @@ fn handle_list_events(args: serde_json::Value, db: &Database) -> ToolCallResult 
     }
 }
 
+fn event_to_dto(e: &Event) -> serde_json::Value {
+    json!({
+        "id": e.id,
+        "calendar_id": e.calendar_id,
+        "title": e.title,
+        "description": e.description,
+        "location": e.location,
+        "start_time": e.start_time.to_rfc3339(),
+        "end_time": e.end_time.to_rfc3339(),
+        "all_day": e.all_day,
+        "rrule": e.rrule,
+        "time_str": e.time_str(),
+    })
+}
+
+fn event_intersects_date_range(e: &Event, start_d: NaiveDate, end_d: NaiveDate) -> bool {
+    let ev_start = e.start_time.date_naive();
+    let ev_end = e.end_time.date_naive();
+    if ev_end >= start_d && ev_start <= end_d {
+        return true;
+    }
+    if e.rrule.is_some() {
+        let mut cur = start_d.max(ev_start);
+        while cur <= end_d {
+            if e.occurs_on(cur) {
+                return true;
+            }
+            cur += chrono::Duration::days(1);
+        }
+    }
+    false
+}
+
+fn normalize_rrule_arg(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("RRULE:") {
+        trimmed[6..].trim()
+    } else {
+        trimmed
+    };
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if crate::model::rrule::parse_rrule(clean).is_none() {
+        return Err(format!(
+            "Invalid RRULE '{}'. Expected RFC 5545 format like 'FREQ=WEEKLY;BYDAY=MO,WE,FR'.",
+            raw
+        ));
+    }
+    Ok(Some(clean.to_string()))
+}
+
 #[derive(Deserialize)]
 struct GetEventArgs {
     id: String,
@@ -373,18 +429,10 @@ fn handle_get_event(args: serde_json::Value, db: &Database) -> ToolCallResult {
 
     match db.get_event_by_id(&args.id) {
         Ok(Some(ev)) => {
-            let dto = json!({
-                "id": ev.id,
-                "calendar_id": ev.calendar_id,
-                "title": ev.title,
-                "description": ev.description,
-                "location": ev.location,
-                "start_time": ev.start_time.to_rfc3339(),
-                "end_time": ev.end_time.to_rfc3339(),
-                "all_day": ev.all_day,
-                "time_str": ev.time_str(),
-                "updated_at": ev.updated_at.to_rfc3339(),
-            });
+            let mut dto = event_to_dto(&ev);
+            if let Some(obj) = dto.as_object_mut() {
+                obj.insert("updated_at".to_string(), json!(ev.updated_at.to_rfc3339()));
+            }
             match ToolCallResult::json(&dto) {
                 Ok(res) => res,
                 Err(e) => ToolCallResult::error(format!("Serialization error: {}", e)),
@@ -404,6 +452,7 @@ struct CreateEventArgs {
     calendar_id: Option<String>,
     description: Option<String>,
     location: Option<String>,
+    rrule: Option<String>,
 }
 
 fn handle_create_event(args: serde_json::Value, db: &Database) -> ToolCallResult {
@@ -469,26 +518,25 @@ fn handle_create_event(args: serde_json::Value, db: &Database) -> ToolCallResult
         },
     };
 
+    let rrule = match args.rrule {
+        Some(ref raw) => match normalize_rrule_arg(raw) {
+            Ok(parsed) => parsed,
+            Err(msg) => return ToolCallResult::error(msg),
+        },
+        None => None,
+    };
+
     let mut event = Event::new(calendar_id, title, start_time, end_time, all_day);
     event.description = args.description;
     event.location = args.location;
+    event.rrule = rrule;
 
     match db.save_event(&event) {
         Ok(_) => {
             let dto = json!({
                 "status": "success",
                 "message": "Event created successfully",
-                "event": {
-                    "id": event.id,
-                    "calendar_id": event.calendar_id,
-                    "title": event.title,
-                    "description": event.description,
-                    "location": event.location,
-                    "start_time": event.start_time.to_rfc3339(),
-                    "end_time": event.end_time.to_rfc3339(),
-                    "all_day": event.all_day,
-                    "time_str": event.time_str(),
-                }
+                "event": event_to_dto(&event),
             });
             match ToolCallResult::json(&dto) {
                 Ok(res) => res,
@@ -509,6 +557,7 @@ struct UpdateEventArgs {
     calendar_id: Option<String>,
     description: Option<String>,
     location: Option<String>,
+    rrule: Option<String>,
 }
 
 fn handle_update_event(args: serde_json::Value, db: &Database) -> ToolCallResult {
@@ -578,6 +627,13 @@ fn handle_update_event(args: serde_json::Value, db: &Database) -> ToolCallResult
         event.location = args.location;
     }
 
+    if let Some(ref raw_rrule) = args.rrule {
+        match normalize_rrule_arg(raw_rrule) {
+            Ok(parsed) => event.rrule = parsed,
+            Err(msg) => return ToolCallResult::error(msg),
+        }
+    }
+
     event.updated_at = Local::now();
     if event.sync_status == SyncStatus::Synced {
         event.sync_status = SyncStatus::UpdatedLocally;
@@ -588,17 +644,7 @@ fn handle_update_event(args: serde_json::Value, db: &Database) -> ToolCallResult
             let dto = json!({
                 "status": "success",
                 "message": "Event updated successfully",
-                "event": {
-                    "id": event.id,
-                    "calendar_id": event.calendar_id,
-                    "title": event.title,
-                    "description": event.description,
-                    "location": event.location,
-                    "start_time": event.start_time.to_rfc3339(),
-                    "end_time": event.end_time.to_rfc3339(),
-                    "all_day": event.all_day,
-                    "time_str": event.time_str(),
-                }
+                "event": event_to_dto(&event),
             });
             match ToolCallResult::json(&dto) {
                 Ok(res) => res,
@@ -663,22 +709,7 @@ fn handle_search_events(args: serde_json::Value, db: &Database) -> ToolCallResul
 
     match db.search_events(query, args.limit.or(Some(20))) {
         Ok(events) => {
-            let event_dtos: Vec<serde_json::Value> = events
-                .iter()
-                .map(|e| {
-                    json!({
-                        "id": e.id,
-                        "calendar_id": e.calendar_id,
-                        "title": e.title,
-                        "description": e.description,
-                        "location": e.location,
-                        "start_time": e.start_time.to_rfc3339(),
-                        "end_time": e.end_time.to_rfc3339(),
-                        "all_day": e.all_day,
-                        "time_str": e.time_str(),
-                    })
-                })
-                .collect();
+            let event_dtos: Vec<serde_json::Value> = events.iter().map(event_to_dto).collect();
 
             let dto = json!({
                 "query": query,
@@ -747,14 +778,28 @@ fn handle_find_free_slots(args: serde_json::Value, db: &Database) -> ToolCallRes
             Err(e) => return ToolCallResult::error(format!("Failed to retrieve events: {}", e)),
         };
 
-    // Filter to timed events that intersect with [window_start, window_end]
+    // Filter to timed events that occur on target_date and intersect with [window_start, window_end]
     let mut busy_intervals: Vec<(DateTime<Local>, DateTime<Local>)> = Vec::new();
     for ev in events {
-        if ev.all_day {
+        if ev.all_day || !ev.occurs_on(target_date) {
             continue;
         }
-        let clamped_start = max(ev.start_time, window_start);
-        let clamped_end = min(ev.end_time, window_end);
+        let (occ_start, occ_end) = if ev.start_time.date_naive() <= target_date
+            && ev.end_time.date_naive() >= target_date
+        {
+            (ev.start_time, ev.end_time)
+        } else {
+            let dur = ev.end_time - ev.start_time;
+            let s_naive = target_date.and_time(ev.start_time.time());
+            let occ_s = Local
+                .from_local_datetime(&s_naive)
+                .single()
+                .or_else(|| Local.from_local_datetime(&s_naive).earliest())
+                .unwrap_or(ev.start_time);
+            (occ_s, occ_s + dur)
+        };
+        let clamped_start = max(occ_start, window_start);
+        let clamped_end = min(occ_end, window_end);
         if clamped_start < clamped_end {
             busy_intervals.push((clamped_start, clamped_end));
         }

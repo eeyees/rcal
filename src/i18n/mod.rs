@@ -468,6 +468,30 @@ impl Language {
         self.translations().field_description
     }
 
+    pub fn field_repeat(&self) -> &'static str {
+        match self {
+            Language::Ko => " 반복:        ",
+            Language::Ja => " 繰り返し:    ",
+            Language::ZhCn => " 重复:        ",
+            Language::ZhTw => " 重複:        ",
+            Language::Es => " Repetir:     ",
+            Language::Fr => " Répétition:  ",
+            Language::De => " Wiederholen: ",
+            Language::Ru => " Повтор:      ",
+            _ => " Repeat:      ",
+        }
+    }
+
+    pub fn placeholder_repeat(&self) -> &'static str {
+        match self {
+            Language::Ko => "(없음 — Space로 순환 또는 RRULE 입력)",
+            Language::Ja => "(なし — Spaceで切替またはRRULE入力)",
+            Language::ZhCn => "(无 — 按空格切换或输入RRULE)",
+            Language::ZhTw => "(無 — 按空白鍵切換或輸入RRULE)",
+            _ => "(None — Space to cycle or type RRULE)",
+        }
+    }
+
     pub fn placeholder_title(&self) -> &'static str {
         self.translations().placeholder_title
     }

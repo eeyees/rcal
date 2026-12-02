@@ -70,11 +70,12 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                 form_action_close = true;
             }
             KeyCode::Tab | KeyCode::Down => {
-                form.active_field = (form.active_field + 1) % 10;
+                form.active_field =
+                    (form.active_field + 1) % crate::app::EventFormState::TOTAL_FIELDS;
             }
             KeyCode::BackTab | KeyCode::Up => {
                 if form.active_field == 0 {
-                    form.active_field = 9;
+                    form.active_field = crate::app::EventFormState::TOTAL_FIELDS - 1;
                 } else {
                     form.active_field -= 1;
                 }
@@ -94,8 +95,10 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                     if let Some(c) = app.calendars.get(prev_idx) {
                         form.calendar_id = c.id.clone();
                     }
-                } else if form.active_field == 9 {
-                    form.active_field = 8;
+                } else if form.active_field == 8 {
+                    form.cycle_rrule(false);
+                } else if form.active_field == 10 {
+                    form.active_field = 9;
                 }
             }
             KeyCode::Right => {
@@ -110,11 +113,13 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                         form.calendar_id = c.id.clone();
                     }
                 } else if form.active_field == 8 {
-                    form.active_field = 9;
+                    form.cycle_rrule(true);
+                } else if form.active_field == 9 {
+                    form.active_field = 10;
                 }
             }
             KeyCode::Enter => {
-                if form.active_field == 9 {
+                if form.active_field == 10 {
                     form_action_close = true;
                 } else {
                     form_action_save = Some(form.clone());
@@ -135,9 +140,12 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                 form.all_day = !form.all_day;
             }
             KeyCode::Char(' ') if form.active_field == 8 => {
-                form_action_save = Some(form.clone());
+                form.cycle_rrule(true);
             }
             KeyCode::Char(' ') if form.active_field == 9 => {
+                form_action_save = Some(form.clone());
+            }
+            KeyCode::Char(' ') if form.active_field == 10 => {
                 form_action_close = true;
             }
             KeyCode::Backspace => match form.active_field {
@@ -159,6 +167,9 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                 7 => {
                     form.description.pop();
                 }
+                8 => {
+                    form.rrule.pop();
+                }
                 _ => {}
             },
             KeyCode::Char(c) => match form.active_field {
@@ -168,6 +179,7 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                 4 => form.end_time_str.push(c),
                 6 => form.location.push(c),
                 7 => form.description.push(c),
+                8 => form.rrule.push(c),
                 _ => {}
             },
             _ => {}
@@ -744,14 +756,24 @@ fn handle_key_event(app: &mut App, key: KeyEvent) -> Result<()> {
                     SettingsSection::Holidays => match norm_code {
                         KeyCode::Right | KeyCode::Down => {
                             let all = crate::holidays::HolidayRegion::ALL;
-                            let cur_pos = all.iter().position(|r| *r == app.holiday_region).unwrap_or(0);
+                            let cur_pos = all
+                                .iter()
+                                .position(|r| *r == app.holiday_region)
+                                .unwrap_or(0);
                             let next_pos = (cur_pos + 1) % all.len();
                             let _ = app.set_holiday_region(all[next_pos]);
                         }
                         KeyCode::Left | KeyCode::Up => {
                             let all = crate::holidays::HolidayRegion::ALL;
-                            let cur_pos = all.iter().position(|r| *r == app.holiday_region).unwrap_or(0);
-                            let prev_pos = if cur_pos == 0 { all.len() - 1 } else { cur_pos - 1 };
+                            let cur_pos = all
+                                .iter()
+                                .position(|r| *r == app.holiday_region)
+                                .unwrap_or(0);
+                            let prev_pos = if cur_pos == 0 {
+                                all.len() - 1
+                            } else {
+                                cur_pos - 1
+                            };
                             let _ = app.set_holiday_region(all[prev_pos]);
                         }
                         KeyCode::Char('k') | KeyCode::Char('K') => {

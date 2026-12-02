@@ -202,4 +202,105 @@ mod tests {
             "Error should mention state mismatch"
         );
     }
+
+    #[test]
+    fn test_oauth_token_refresh_detection_and_config() {
+        use chrono::{Duration, Local};
+        use rcal::sync::SyncEngine;
+
+        let now = Local::now();
+        let mut google_acc = CalDavAccount::new_oauth(
+            "Google Work".to_string(),
+            ProviderType::Google,
+            "my-cid".to_string(),
+            "my-sec".to_string(),
+            Some("access-1".to_string()),
+            Some("refresh-1".to_string()),
+        );
+        google_acc.token_expires_at = Some(now + Duration::minutes(30));
+        assert!(!SyncEngine::needs_token_refresh(&google_acc, now));
+
+        // Within 60s of expiry -> needs refresh
+        google_acc.token_expires_at = Some(now + Duration::seconds(30));
+        assert!(SyncEngine::needs_token_refresh(&google_acc, now));
+
+        // Already expired -> needs refresh
+        google_acc.token_expires_at = Some(now - Duration::minutes(5));
+        assert!(SyncEngine::needs_token_refresh(&google_acc, now));
+
+        // Missing access token with refresh token -> needs refresh
+        google_acc.token_expires_at = None;
+        google_acc.access_token = None;
+        assert!(SyncEngine::needs_token_refresh(&google_acc, now));
+
+        // Without refresh token -> cannot refresh
+        google_acc.refresh_token = None;
+        assert!(!SyncEngine::needs_token_refresh(&google_acc, now));
+
+        // OAuth2Config resolution
+        let cfg = SyncEngine::oauth_config_for_account(&google_acc).unwrap();
+        assert_eq!(cfg.client_id, "my-cid");
+        assert_eq!(cfg.client_secret, "my-sec");
+
+        assert!(SyncEngine::is_unauthorized_error(&anyhow::anyhow!(
+            "Google API error (401 Unauthorized): Invalid Credentials"
+        )));
+        assert!(!SyncEngine::is_unauthorized_error(&anyhow::anyhow!(
+            "Network timeout"
+        )));
+    }
+
+    #[test]
+    fn test_google_and_microsoft_rrule_conversion() {
+        use chrono::NaiveDate;
+        use rcal::sync::google::{extract_google_rrule, format_google_rrule};
+        use rcal::sync::microsoft::{graph_recurrence_to_rrule, rrule_to_graph_recurrence};
+
+        // Google RRULE helpers
+        let lines = vec!["RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR".to_string()];
+        assert_eq!(
+            extract_google_rrule(Some(&lines)).as_deref(),
+            Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR")
+        );
+        assert_eq!(
+            format_google_rrule(Some("FREQ=DAILY;COUNT=5")),
+            Some(vec!["RRULE:FREQ=DAILY;COUNT=5".to_string()])
+        );
+        assert_eq!(
+            format_google_rrule(Some("RRULE:FREQ=MONTHLY")),
+            Some(vec!["RRULE:FREQ=MONTHLY".to_string()])
+        );
+        assert_eq!(format_google_rrule(Some("   ")), None);
+
+        // Microsoft Graph Recurrence round-trips
+        let start = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let graph_weekly =
+            rrule_to_graph_recurrence("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=6", start).unwrap();
+        assert_eq!(graph_weekly.pattern.pattern_type, "weekly");
+        assert_eq!(graph_weekly.pattern.interval, 2);
+        assert_eq!(graph_weekly.range.range_type, "numbered");
+        assert_eq!(graph_weekly.range.number_of_occurrences, Some(6));
+        let back_weekly = graph_recurrence_to_rrule(&graph_weekly).unwrap();
+        assert!(back_weekly.contains("FREQ=WEEKLY"));
+        assert!(back_weekly.contains("BYDAY=MO,WE"));
+        assert!(back_weekly.contains("INTERVAL=2"));
+        assert!(back_weekly.contains("COUNT=6"));
+
+        let graph_monthly =
+            rrule_to_graph_recurrence("FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20270315", start).unwrap();
+        assert_eq!(graph_monthly.pattern.pattern_type, "absoluteMonthly");
+        assert_eq!(graph_monthly.pattern.day_of_month, Some(15));
+        assert_eq!(graph_monthly.range.end_date.as_deref(), Some("2027-03-15"));
+        let back_monthly = graph_recurrence_to_rrule(&graph_monthly).unwrap();
+        assert_eq!(back_monthly, "FREQ=MONTHLY;BYMONTHDAY=15;UNTIL=20270315");
+
+        let graph_rel_monthly =
+            rrule_to_graph_recurrence("FREQ=MONTHLY;BYDAY=-1FR", start).unwrap();
+        assert_eq!(graph_rel_monthly.pattern.pattern_type, "relativeMonthly");
+        assert_eq!(graph_rel_monthly.pattern.index.as_deref(), Some("last"));
+        assert_eq!(
+            graph_recurrence_to_rrule(&graph_rel_monthly).as_deref(),
+            Some("FREQ=MONTHLY;BYDAY=-1FR")
+        );
+    }
 }

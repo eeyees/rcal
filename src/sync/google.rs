@@ -37,12 +37,19 @@ struct GoogleEventTime {
 struct GoogleEventItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
     summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<String>,
     start: Option<GoogleEventTime>,
     end: Option<GoogleEventTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recurrence: Option<Vec<String>>,
 }
 
 pub struct GoogleCalendarClient {
@@ -84,8 +91,9 @@ impl GoogleCalendarClient {
             .with_context(|| "Failed to query Google Calendar list")?;
 
         if !res.status().is_success() {
+            let status = res.status();
             let err = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Google API error: {}", err));
+            return Err(anyhow!("Google API error ({}): {}", status, err));
         }
 
         let data: GoogleCalendarListResponse = res.json().await?;
@@ -114,7 +122,7 @@ impl GoogleCalendarClient {
     ) -> Result<Vec<Event>> {
         let encoded_cal_id = urlencoding::encode(calendar_id);
         let url = format!(
-            "https://www.googleapis.com/calendar/v3/calendars/{}/events?singleEvents=true&maxResults=250",
+            "https://www.googleapis.com/calendar/v3/calendars/{}/events?maxResults=250",
             encoded_cal_id
         );
 
@@ -123,8 +131,9 @@ impl GoogleCalendarClient {
         })?;
 
         if !res.status().is_success() {
+            let status = res.status();
             let err = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Google Events API error: {}", err));
+            return Err(anyhow!("Google Events API error ({}): {}", status, err));
         }
 
         let data: GoogleEventsListResponse = res.json().await?;
@@ -132,9 +141,13 @@ impl GoogleCalendarClient {
 
         if let Some(items) = data.items {
             for item in items {
+                if item.status.as_deref() == Some("cancelled") {
+                    continue;
+                }
                 if let (Some(start_time), Some(end_time), all_day) =
                     parse_google_time(&item.start, &item.end)
                 {
+                    let rrule = extract_google_rrule(item.recurrence.as_deref());
                     let ev = Event {
                         id: uuid::Uuid::new_v4().to_string(),
                         calendar_id: local_calendar_id.to_string(),
@@ -144,7 +157,7 @@ impl GoogleCalendarClient {
                         start_time,
                         end_time,
                         all_day,
-                        rrule: None,
+                        rrule,
                         sync_status: SyncStatus::Synced,
                         remote_id: item.id,
                         etag: item.etag.map(|s| s.trim_matches('"').to_string()),
@@ -179,8 +192,9 @@ impl GoogleCalendarClient {
             .await?;
 
         if !res.status().is_success() {
+            let status = res.status();
             let err = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Google Insert Event error: {}", err));
+            return Err(anyhow!("Google Insert Event error ({}): {}", status, err));
         }
 
         let created: GoogleEventItem = res.json().await?;
@@ -214,8 +228,9 @@ impl GoogleCalendarClient {
             .await?;
 
         if !res.status().is_success() {
+            let status = res.status();
             let err = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Google Update Event error: {}", err));
+            return Err(anyhow!("Google Update Event error ({}): {}", status, err));
         }
 
         let updated: GoogleEventItem = res.json().await?;
@@ -232,8 +247,9 @@ impl GoogleCalendarClient {
 
         let res = self.client.delete(&url).send().await?;
         if !res.status().is_success() && res.status() != reqwest::StatusCode::NOT_FOUND {
+            let status = res.status();
             let err = res.text().await.unwrap_or_default();
-            return Err(anyhow!("Google Delete Event error: {}", err));
+            return Err(anyhow!("Google Delete Event error ({}): {}", status, err));
         }
         Ok(())
     }
@@ -299,12 +315,47 @@ fn event_to_google_payload(event: &Event) -> GoogleEventItem {
 
     GoogleEventItem {
         id: event.remote_id.clone(),
+        status: None,
         etag: None,
         summary: Some(event.title.clone()),
         description: event.description.clone(),
         location: event.location.clone(),
         start: Some(start),
         end: Some(end),
+        recurrence: format_google_rrule(event.rrule.as_deref()),
+    }
+}
+
+/// Extract RFC 5545 RRULE string (without `RRULE:` prefix) from Google Calendar recurrence lines.
+pub fn extract_google_rrule(recurrence: Option<&[String]>) -> Option<String> {
+    let lines = recurrence?;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("RRULE:") {
+            let rule = trimmed[6..].trim();
+            if !rule.is_empty() {
+                return Some(rule.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Format an optional RRULE string into Google Calendar's `recurrence` array format (`["RRULE:..."]`).
+pub fn format_google_rrule(rrule: Option<&str>) -> Option<Vec<String>> {
+    let raw = rrule?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("RRULE:") {
+        raw[6..].trim()
+    } else {
+        raw
+    };
+    if clean.is_empty() {
+        None
+    } else {
+        Some(vec![format!("RRULE:{}", clean)])
     }
 }
 

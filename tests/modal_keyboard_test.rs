@@ -26,27 +26,27 @@ mod tests {
             assert_eq!(form.active_field, 0); // Initial field: Title
         }
 
-        // Tab through all fields: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 (Save) -> 9 (Cancel) -> 0 (Title)
-        for expected in 1..=9 {
+        // Tab through all fields: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 (Repeat) -> 9 (Save) -> 10 (Cancel) -> 0 (Title)
+        for expected in 1..=10 {
             handle_crossterm_event(&mut app, make_key(KeyCode::Tab)).unwrap();
             if let ActiveModal::EventForm(ref form) = app.modal {
                 assert_eq!(form.active_field, expected, "Expected field {}", expected);
             }
         }
-        // Wrapping from 9 to 0
+        // Wrapping from 10 to 0
         handle_crossterm_event(&mut app, make_key(KeyCode::Tab)).unwrap();
         if let ActiveModal::EventForm(ref form) = app.modal {
             assert_eq!(form.active_field, 0);
         }
 
-        // Shift-Tab (BackTab) backwards: 0 -> 9 -> 8 -> 7 -> ... -> 0
+        // Shift-Tab (BackTab) backwards: 0 -> 10 -> 9 -> 8 -> ... -> 0
         handle_crossterm_event(&mut app, make_key(KeyCode::BackTab)).unwrap();
         if let ActiveModal::EventForm(ref form) = app.modal {
-            assert_eq!(form.active_field, 9);
+            assert_eq!(form.active_field, 10);
         }
         handle_crossterm_event(&mut app, make_key(KeyCode::Up)).unwrap();
         if let ActiveModal::EventForm(ref form) = app.modal {
-            assert_eq!(form.active_field, 8);
+            assert_eq!(form.active_field, 9);
         }
     }
 
@@ -125,10 +125,21 @@ mod tests {
             handle_crossterm_event(&mut app, make_key(KeyCode::Char(c))).unwrap();
         }
 
-        // 9. Tab to Save button (field 8) and press Enter
+        // 9. Repeat / RRULE (field 8): cycle Space -> FREQ=DAILY -> FREQ=WEEKLY
         handle_crossterm_event(&mut app, make_key(KeyCode::Tab)).unwrap();
         if let ActiveModal::EventForm(ref form) = app.modal {
             assert_eq!(form.active_field, 8);
+        }
+        handle_crossterm_event(&mut app, make_key(KeyCode::Char(' '))).unwrap();
+        handle_crossterm_event(&mut app, make_key(KeyCode::Char(' '))).unwrap();
+        if let ActiveModal::EventForm(ref form) = app.modal {
+            assert_eq!(form.rrule, "FREQ=WEEKLY");
+        }
+
+        // 10. Tab to Save button (field 9) and press Enter
+        handle_crossterm_event(&mut app, make_key(KeyCode::Tab)).unwrap();
+        if let ActiveModal::EventForm(ref form) = app.modal {
+            assert_eq!(form.active_field, 9);
         }
         handle_crossterm_event(&mut app, make_key(KeyCode::Enter)).unwrap();
 
@@ -143,6 +154,7 @@ mod tests {
             .expect("Team Sync event must exist");
         assert_eq!(team_sync.location.as_deref(), Some("Room 402"));
         assert_eq!(team_sync.description.as_deref(), Some("Discuss roadmap"));
+        assert_eq!(team_sync.rrule.as_deref(), Some("FREQ=WEEKLY"));
     }
 
     #[test]
@@ -150,14 +162,14 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let mut app = App::new(db).unwrap();
 
-        // Cancel via button (field 9)
+        // Cancel via button (field 10)
         app.open_new_event_modal(None);
-        // Tab to 9: Cancel
-        for _ in 0..9 {
+        // Tab to 10: Cancel
+        for _ in 0..10 {
             handle_crossterm_event(&mut app, make_key(KeyCode::Tab)).unwrap();
         }
         if let ActiveModal::EventForm(ref form) = app.modal {
-            assert_eq!(form.active_field, 9);
+            assert_eq!(form.active_field, 10);
         }
         handle_crossterm_event(&mut app, make_key(KeyCode::Enter)).unwrap();
         assert_eq!(app.modal, ActiveModal::None);

@@ -1,12 +1,14 @@
-use anyhow::{Context, Result};
-use chrono::Local;
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Local};
+use std::collections::HashMap;
 
-use crate::model::{AuthType, CalDavAccount, Calendar, ProviderType, SyncStatus};
+use crate::model::{AuthType, CalDavAccount, Calendar, Event, ProviderType, SyncStatus};
 use crate::storage::Database;
 use crate::sync::caldav::CalDavClient;
 use crate::sync::google::GoogleCalendarClient;
 use crate::sync::ical;
 use crate::sync::microsoft::MicrosoftCalendarClient;
+use crate::sync::oauth::OAuth2Config;
 
 #[derive(Debug, Default, Clone)]
 pub struct SyncResult {
@@ -44,9 +46,7 @@ impl SyncEngine {
                     result.events_pushed += pushed;
                     result.events_pulled += pulled;
 
-                    let mut updated_acc = acc.clone();
-                    updated_acc.last_synced_at = Some(Local::now());
-                    let _ = db.save_account(&updated_acc);
+                    let _ = db.update_account_last_synced(&acc.id, Local::now());
                 }
                 Err(err) => {
                     result.errors.push(format!("{}: {}", acc.name, err));
@@ -74,22 +74,182 @@ impl SyncEngine {
         }
     }
 
+    /// Returns true if an OAuth2 account's access token is missing or within 60s of expiring
+    /// and a refresh token is available.
+    pub fn needs_token_refresh(account: &CalDavAccount, now: DateTime<Local>) -> bool {
+        if account.auth_type != AuthType::OAuth2 {
+            return false;
+        }
+        let has_refresh = account
+            .refresh_token
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_refresh {
+            return false;
+        }
+        let missing_access = account
+            .access_token
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_access {
+            return true;
+        }
+        account
+            .token_expires_at
+            .map(|exp| exp <= now + chrono::Duration::seconds(60))
+            .unwrap_or(false)
+    }
+
+    /// Builds the OAuth2Config corresponding to an account's provider and stored client credentials.
+    pub fn oauth_config_for_account(account: &CalDavAccount) -> Option<OAuth2Config> {
+        let potential_secret = (!account.password.trim().is_empty()
+            && account.access_token.as_deref() != Some(account.password.as_str()))
+        .then_some(account.password.as_str());
+
+        match account.provider {
+            ProviderType::Google => {
+                let (cid, csec) = OAuth2Config::resolve_google_credentials(
+                    account.client_id.as_deref(),
+                    potential_secret,
+                );
+                Some(OAuth2Config::for_google(&cid, &csec))
+            }
+            ProviderType::Microsoft | ProviderType::Samsung => {
+                let (cid, csec) = OAuth2Config::resolve_microsoft_credentials(
+                    account.client_id.as_deref(),
+                    potential_secret,
+                );
+                Some(OAuth2Config::for_microsoft(&cid, &csec))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns true if an error appears to be an HTTP 401 / expired-token authentication failure.
+    pub fn is_unauthorized_error(err: &anyhow::Error) -> bool {
+        let lower = format!("{:#}", err).to_ascii_lowercase();
+        lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("invalidauthenticationtoken")
+            || lower.contains("invalid_token")
+            || lower.contains("token is expired")
+            || lower.contains("unauthenticated")
+    }
+
+    /// Refreshes an OAuth2 account's access token using its refresh_token and persists it to DB.
+    pub async fn refresh_oauth_account(
+        db: &Database,
+        account: &CalDavAccount,
+    ) -> Result<CalDavAccount> {
+        let refresh_token = account
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("No refresh token available for {}", account.name))?;
+
+        let cfg = Self::oauth_config_for_account(account)
+            .ok_or_else(|| anyhow!("OAuth2 not supported for provider {:?}", account.provider))?;
+
+        let token_resp = cfg.refresh_access_token(refresh_token).await?;
+
+        let mut updated = account.clone();
+        let password_held_access_token =
+            account.access_token.as_deref() == Some(account.password.as_str());
+        if password_held_access_token || updated.password.trim().is_empty() {
+            updated.password = token_resp.access_token.clone();
+        }
+        updated.access_token = Some(token_resp.access_token);
+        if let Some(new_rt) = token_resp.refresh_token.filter(|s| !s.trim().is_empty()) {
+            updated.refresh_token = Some(new_rt);
+        }
+        if let Some(secs) = token_resp.expires_in {
+            updated.token_expires_at = Some(Local::now() + chrono::Duration::seconds(secs));
+        }
+
+        db.save_account(&updated)?;
+        Ok(updated)
+    }
+
+    async fn ensure_valid_oauth_account(db: &Database, account: &CalDavAccount) -> CalDavAccount {
+        if Self::needs_token_refresh(account, Local::now()) {
+            if let Ok(refreshed) = Self::refresh_oauth_account(db, account).await {
+                return refreshed;
+            }
+        }
+        account.clone()
+    }
+
+    fn upsert_pulled_events(
+        db: &Database,
+        local_cal_id: &str,
+        pulled_events: Vec<Event>,
+    ) -> Result<usize> {
+        let existing_events = db.get_events_by_calendar(local_cal_id)?;
+        let mut by_remote_id: HashMap<String, Event> = HashMap::new();
+        for ev in existing_events {
+            if let Some(ref r_id) = ev.remote_id {
+                by_remote_id.insert(r_id.clone(), ev);
+            }
+        }
+
+        let mut pulled_count = 0;
+        for ev in pulled_events {
+            if let Some(ref r_id) = ev.remote_id {
+                if let Some(existing_ev) = by_remote_id.get(r_id) {
+                    // Never clobber pending local edits or pending deletions
+                    if existing_ev.sync_status == SyncStatus::Synced && existing_ev.etag != ev.etag
+                    {
+                        let mut updated = ev;
+                        updated.id = existing_ev.id.clone();
+                        db.save_event(&updated)?;
+                        pulled_count += 1;
+                    }
+                    continue;
+                }
+            }
+            db.save_event(&ev)?;
+            pulled_count += 1;
+        }
+        Ok(pulled_count)
+    }
+
     // Google Calendar Sync
     async fn sync_google(db: &Database, account: &CalDavAccount) -> Result<(usize, usize)> {
-        let token = account.access_token.as_deref().unwrap_or(&account.password);
-        let client = GoogleCalendarClient::new(token.to_string());
+        let mut active_account = Self::ensure_valid_oauth_account(db, account).await;
+        let token = active_account
+            .access_token
+            .as_deref()
+            .unwrap_or(&active_account.password);
+        let mut client = GoogleCalendarClient::new(token.to_string());
 
-        let remote_cals = client
-            .list_calendars()
-            .await
-            .with_context(|| "Google calendar list failed")?;
+        let remote_cals = match client.list_calendars().await {
+            Ok(cals) => cals,
+            Err(err)
+                if Self::is_unauthorized_error(&err) && active_account.refresh_token.is_some() =>
+            {
+                active_account = Self::refresh_oauth_account(db, &active_account).await?;
+                let new_token = active_account
+                    .access_token
+                    .as_deref()
+                    .unwrap_or(&active_account.password);
+                client = GoogleCalendarClient::new(new_token.to_string());
+                client
+                    .list_calendars()
+                    .await
+                    .with_context(|| "Google calendar list failed after token refresh")?
+            }
+            Err(err) => return Err(err).with_context(|| "Google calendar list failed"),
+        };
 
         let local_cals = db.get_calendars()?;
         let mut active_calendar_mappings = Vec::new();
 
         for r_cal in remote_cals {
             let existing = local_cals.iter().find(|c| {
-                c.account_id.as_deref() == Some(&account.id)
+                c.account_id.as_deref() == Some(&active_account.id)
                     && c.remote_url.as_deref() == Some(&r_cal.href)
             });
 
@@ -98,7 +258,7 @@ impl SyncEngine {
             } else {
                 let new_cal = Calendar {
                     id: format!("cal_google_{}", uuid::Uuid::new_v4()),
-                    account_id: Some(account.id.clone()),
+                    account_id: Some(active_account.id.clone()),
                     name: format!("{} (Google)", r_cal.name),
                     color_code: r_cal.color_code.unwrap_or_else(|| "#4285F4".to_string()),
                     provider: ProviderType::Google,
@@ -144,11 +304,16 @@ impl SyncEngine {
                         }
                     }
                     SyncStatus::DeletedLocally => {
-                        if let Some(ref r_id) = ev.remote_id {
-                            let _ = client.delete_event(&google_cal_id, r_id).await;
+                        let remote_ok = match ev.remote_id {
+                            Some(ref r_id) => {
+                                client.delete_event(&google_cal_id, r_id).await.is_ok()
+                            }
+                            None => true,
+                        };
+                        if remote_ok {
+                            db.purge_event(&ev.id)?;
+                            total_pushed += 1;
                         }
-                        db.delete_event(&ev.id)?;
-                        total_pushed += 1;
                     }
                     SyncStatus::Synced => {}
                 }
@@ -164,24 +329,7 @@ impl SyncEngine {
                         google_cal_id
                     )
                 })?;
-            for g_ev in events {
-                let all_events = db.get_all_events()?;
-                let existing = all_events
-                    .iter()
-                    .find(|e| e.calendar_id == local_cal_id && e.remote_id == g_ev.remote_id);
-
-                if let Some(existing_ev) = existing {
-                    if existing_ev.etag != g_ev.etag {
-                        let mut updated = g_ev;
-                        updated.id = existing_ev.id.clone();
-                        db.save_event(&updated)?;
-                        total_pulled += 1;
-                    }
-                } else {
-                    db.save_event(&g_ev)?;
-                    total_pulled += 1;
-                }
-            }
+            total_pulled += Self::upsert_pulled_events(db, &local_cal_id, events)?;
         }
 
         Ok((total_pushed, total_pulled))
@@ -189,44 +337,62 @@ impl SyncEngine {
 
     // Microsoft 365 Sync
     async fn sync_microsoft(db: &Database, account: &CalDavAccount) -> Result<(usize, usize)> {
-        let token = account.access_token.as_deref().unwrap_or(&account.password);
-        let client = MicrosoftCalendarClient::new(token.to_string());
+        let mut active_account = Self::ensure_valid_oauth_account(db, account).await;
+        let token = active_account
+            .access_token
+            .as_deref()
+            .unwrap_or(&active_account.password);
+        let mut client = MicrosoftCalendarClient::new(token.to_string());
 
-        let remote_cals = client
-            .list_calendars()
-            .await
-            .with_context(|| "Microsoft calendar list failed")?;
+        let remote_cals = match client.list_calendars().await {
+            Ok(cals) => cals,
+            Err(err)
+                if Self::is_unauthorized_error(&err) && active_account.refresh_token.is_some() =>
+            {
+                active_account = Self::refresh_oauth_account(db, &active_account).await?;
+                let new_token = active_account
+                    .access_token
+                    .as_deref()
+                    .unwrap_or(&active_account.password);
+                client = MicrosoftCalendarClient::new(new_token.to_string());
+                client
+                    .list_calendars()
+                    .await
+                    .with_context(|| "Microsoft calendar list failed after token refresh")?
+            }
+            Err(err) => return Err(err).with_context(|| "Microsoft calendar list failed"),
+        };
 
         let local_cals = db.get_calendars()?;
         let mut active_calendar_mappings = Vec::new();
 
         for r_cal in remote_cals {
             let existing = local_cals.iter().find(|c| {
-                c.account_id.as_deref() == Some(&account.id)
+                c.account_id.as_deref() == Some(&active_account.id)
                     && c.remote_url.as_deref() == Some(&r_cal.href)
             });
 
             let local_cal_id = if let Some(found) = existing {
                 found.id.clone()
             } else {
-                let default_color = if account.provider == ProviderType::Samsung {
+                let default_color = if active_account.provider == ProviderType::Samsung {
                     "#034EA2"
                 } else {
                     "#0078D4"
                 };
-                let suffix = if account.provider == ProviderType::Samsung {
+                let suffix = if active_account.provider == ProviderType::Samsung {
                     "Samsung"
                 } else {
                     "MS 365"
                 };
                 let new_cal = Calendar {
                     id: format!("cal_ms_{}", uuid::Uuid::new_v4()),
-                    account_id: Some(account.id.clone()),
+                    account_id: Some(active_account.id.clone()),
                     name: format!("{} ({})", r_cal.name, suffix),
                     color_code: r_cal
                         .color_code
                         .unwrap_or_else(|| default_color.to_string()),
-                    provider: account.provider,
+                    provider: active_account.provider,
                     enabled: true,
                     is_default: false,
                     remote_url: Some(r_cal.href.clone()),
@@ -270,11 +436,14 @@ impl SyncEngine {
                         }
                     }
                     SyncStatus::DeletedLocally => {
-                        if let Some(ref r_id) = ev.remote_id {
-                            let _ = client.delete_event(&ms_cal_id, r_id).await;
+                        let remote_ok = match ev.remote_id {
+                            Some(ref r_id) => client.delete_event(&ms_cal_id, r_id).await.is_ok(),
+                            None => true,
+                        };
+                        if remote_ok {
+                            db.purge_event(&ev.id)?;
+                            total_pushed += 1;
                         }
-                        db.delete_event(&ev.id)?;
-                        total_pushed += 1;
                     }
                     SyncStatus::Synced => {}
                 }
@@ -287,24 +456,7 @@ impl SyncEngine {
                 .with_context(|| {
                     format!("Failed to list events for Microsoft calendar {}", ms_cal_id)
                 })?;
-            for ms_ev in events {
-                let all_events = db.get_all_events()?;
-                let existing = all_events
-                    .iter()
-                    .find(|e| e.calendar_id == local_cal_id && e.remote_id == ms_ev.remote_id);
-
-                if let Some(existing_ev) = existing {
-                    if existing_ev.etag != ms_ev.etag {
-                        let mut updated = ms_ev;
-                        updated.id = existing_ev.id.clone();
-                        db.save_event(&updated)?;
-                        total_pulled += 1;
-                    }
-                } else {
-                    db.save_event(&ms_ev)?;
-                    total_pulled += 1;
-                }
-            }
+            total_pulled += Self::upsert_pulled_events(db, &local_cal_id, events)?;
         }
 
         Ok((total_pushed, total_pulled))
@@ -397,16 +549,24 @@ impl SyncEngine {
                         }
                     }
                     SyncStatus::DeletedLocally => {
-                        if let Some(ref r_id) = ev.remote_id {
-                            let event_href = if remote_href.ends_with('/') {
-                                format!("{}{}.ics", remote_href, r_id)
-                            } else {
-                                format!("{}/{}.ics", remote_href, r_id)
-                            };
-                            let _ = client.delete_event(&event_href, ev.etag.as_deref()).await;
+                        let remote_ok = match ev.remote_id {
+                            Some(ref r_id) => {
+                                let event_href = if remote_href.ends_with('/') {
+                                    format!("{}{}.ics", remote_href, r_id)
+                                } else {
+                                    format!("{}/{}.ics", remote_href, r_id)
+                                };
+                                client
+                                    .delete_event(&event_href, ev.etag.as_deref())
+                                    .await
+                                    .is_ok()
+                            }
+                            None => true,
+                        };
+                        if remote_ok {
+                            db.purge_event(&ev.id)?;
+                            total_pushed += 1;
                         }
-                        db.delete_event(&ev.id)?;
-                        total_pushed += 1;
                     }
                     SyncStatus::Synced => {}
                 }
@@ -418,32 +578,16 @@ impl SyncEngine {
                 .await
                 .with_context(|| format!("Failed to fetch events from {}", remote_href))?;
 
+            let mut pulled_batch = Vec::new();
             for r_ev in remote_events {
-                let parsed_events = ical::ics_to_events(
+                pulled_batch.extend(ical::ics_to_events(
                     &r_ev.ics_content,
                     &local_cal_id,
                     &r_ev.href,
                     r_ev.etag.as_deref(),
-                );
-                for p_ev in parsed_events {
-                    let all_events = db.get_all_events()?;
-                    let existing = all_events
-                        .iter()
-                        .find(|e| e.calendar_id == local_cal_id && e.remote_id == p_ev.remote_id);
-
-                    if let Some(existing_ev) = existing {
-                        if existing_ev.etag != p_ev.etag {
-                            let mut updated = p_ev;
-                            updated.id = existing_ev.id.clone();
-                            db.save_event(&updated)?;
-                            total_pulled += 1;
-                        }
-                    } else {
-                        db.save_event(&p_ev)?;
-                        total_pulled += 1;
-                    }
-                }
+                ));
             }
+            total_pulled += Self::upsert_pulled_events(db, &local_cal_id, pulled_batch)?;
         }
 
         Ok((total_pushed, total_pulled))

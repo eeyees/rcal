@@ -11,7 +11,7 @@ use crate::mouse::HitTarget;
 
 pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
     let popup_width = 66.min(area.width.saturating_sub(4));
-    let popup_height = 20.min(area.height.saturating_sub(4));
+    let popup_height = 21.min(area.height.saturating_sub(4));
 
     let popup_rect = Rect {
         x: area.x + (area.width.saturating_sub(popup_width)) / 2,
@@ -53,6 +53,7 @@ pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
             Constraint::Length(1), // All-day toggle
             Constraint::Length(1), // Location
             Constraint::Length(2), // Description
+            Constraint::Length(1), // Repeat (RRULE)
             Constraint::Min(1),    // Spacing
             Constraint::Length(1), // Action buttons [ Save ] [ Cancel ]
         ])
@@ -211,6 +212,33 @@ pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
     f.render_widget(Paragraph::new(desc_line), chunks[7]);
     app.hit_map.register(chunks[7], HitTarget::ModalField(7));
 
+    // 8: Repeat (RRULE)
+    let mut repeat_spans = vec![
+        Span::styled(lang.field_repeat(), Style::default().fg(theme.text_muted)),
+        Span::styled(
+            if form.rrule.is_empty() {
+                lang.placeholder_repeat()
+            } else {
+                &form.rrule
+            },
+            if form.active_field == 8 {
+                active_style
+            } else {
+                normal_style
+            },
+        ),
+    ];
+    if !form.rrule.trim().is_empty() {
+        if let Some(desc) = crate::model::rrule::format_rrule_description(&form.rrule, lang) {
+            repeat_spans.push(Span::styled(
+                format!(" ({})", desc),
+                Style::default().fg(theme.accent),
+            ));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(repeat_spans)), chunks[8]);
+    app.hit_map.register(chunks[8], HitTarget::ModalField(8));
+
     // Action Buttons: [ Save ] [ Cancel ]
     let btn_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -221,9 +249,9 @@ pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
             Constraint::Length(14), // [ Cancel ]
             Constraint::Min(1),
         ])
-        .split(chunks[9]);
+        .split(chunks[10]);
 
-    let is_save_focused = form.active_field == 8;
+    let is_save_focused = form.active_field == 9;
     let save_text = if is_save_focused {
         format!(" ▶ {} ◀ ", lang.btn_save())
     } else {
@@ -246,7 +274,7 @@ pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
     f.render_widget(btn_save, btn_chunks[1]);
     app.hit_map.register(btn_chunks[1], HitTarget::ModalSave);
 
-    let is_cancel_focused = form.active_field == 9;
+    let is_cancel_focused = form.active_field == 10;
     let cancel_text = if is_cancel_focused {
         format!(" ▶ {} ◀ ", lang.btn_cancel())
     } else {
@@ -306,8 +334,13 @@ pub fn render(f: &mut Frame, app: &mut App, form: &EventFormState, area: Rect) {
             let val_w = Span::raw(&form.description).width() as u16;
             (chunks[7].x + label_w + val_w, chunks[7].y)
         }
-        8 => (btn_chunks[1].x + btn_chunks[1].width / 2, btn_chunks[1].y),
-        9 => (btn_chunks[3].x + btn_chunks[3].width / 2, btn_chunks[3].y),
+        8 => {
+            let label_w = Span::raw(lang.field_repeat()).width() as u16;
+            let val_w = Span::raw(&form.rrule).width() as u16;
+            (chunks[8].x + label_w + val_w, chunks[8].y)
+        }
+        9 => (btn_chunks[1].x + btn_chunks[1].width / 2, btn_chunks[1].y),
+        10 => (btn_chunks[3].x + btn_chunks[3].width / 2, btn_chunks[3].y),
         _ => (chunks[0].x, chunks[0].y),
     };
     let safe_x = cursor_pos.0.min(popup_rect.right().saturating_sub(2));
